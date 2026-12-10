@@ -1,0 +1,647 @@
+import {
+  AIRLINES,
+  buildApproachWaypoints,
+  distance,
+  getHoldingPreviewPoints,
+  GROUND_NODES,
+  WORLD_HEIGHT,
+  WORLD_WIDTH,
+} from '../game/map';
+import { Flight, GameState, Vec2 } from '../game/types';
+import { DEFAULT_TUNING, GameTuning } from '../game/tuning';
+import { assets, AssetKey } from './assets';
+import { drawAirfield, drawBackdrop, drawIsland, drawTerminal, drawThundercloud, drawTowersAndFlora } from './scene';
+import { BODY_FRAMES, Expression, PlaneSpriteAtlas } from './planeSprites';
+
+const HOLDING_PREVIEW = getHoldingPreviewPoints(52);
+const OUTLINE = '#2a221d';
+
+export class IslandCanvasRenderer {
+  public zoomMode: 'NORMAL' | 'ZOOM_ISLAND' = 'NORMAL';
+  public tuning: GameTuning = { ...DEFAULT_TUNING };
+  private readonly sprites = new PlaneSpriteAtlas();
+
+  public toggleZoom(): 'NORMAL' | 'ZOOM_ISLAND' {
+    this.zoomMode = this.zoomMode === 'NORMAL' ? 'ZOOM_ISLAND' : 'NORMAL';
+    return this.zoomMode;
+  }
+
+  public hitTestFlight(canvas: HTMLCanvasElement, clientX: number, clientY: number, state: GameState): Flight | null {
+    const rect = canvas.getBoundingClientRect();
+    const sx = ((clientX - rect.left) / rect.width) * WORLD_WIDTH;
+    const sy = ((clientY - rect.top) / rect.height) * WORLD_HEIGHT;
+    const worldPt = this.screenToWorld(sx, sy);
+
+    let best: Flight | null = null;
+    let bestDist = this.tuning.clickHitRadiusPx;
+    for (const f of state.flights) {
+      if (f.phase === 'RADAR_INBOUND' || f.phase === 'COMPLETED') continue;
+      const hitPos = { x: f.pos.x, y: f.pos.y - f.altitude * 16 };
+      const d = distance(worldPt, hitPos);
+      if (d < bestDist) {
+        bestDist = d;
+        best = f;
+      }
+    }
+    return best;
+  }
+
+  private screenToWorld(sx: number, sy: number): Vec2 {
+    if (this.zoomMode === 'NORMAL') return { x: sx, y: sy };
+    const cx = 575;
+    const cy = 465;
+    const z = this.tuning.islandZoomScale;
+    return {
+      x: cx + (sx - cx) / z,
+      y: cy + (sy - cy) / z,
+    };
+  }
+
+  public render(canvas: HTMLCanvasElement, state: GameState, nowSec: number): void {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const targetW = Math.max(1, Math.floor(canvas.clientWidth * dpr));
+    const targetH = Math.max(1, Math.floor(canvas.clientHeight * dpr));
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+
+    ctx.save();
+    ctx.scale(targetW / WORLD_WIDTH, targetH / WORLD_HEIGHT);
+
+    // 1. Sky + Horizon + Ocean + Clouds + Boats (background)
+    drawBackdrop(ctx, nowSec);
+
+    // Apply subtle zoom-in toward island if toggled
+    if (this.zoomMode === 'ZOOM_ISLAND') {
+      const z = this.tuning.islandZoomScale;
+      ctx.save();
+      ctx.translate(575, 465);
+      ctx.scale(z, z);
+      ctx.translate(-575, -465);
+    }
+
+    // 2. Kawaii 2.5D Isometric Island, Runway, Taxiways, Gates, Terminal, Towers
+    drawIsland(ctx, nowSec);
+    drawAirfield(ctx, state, nowSec);
+    drawTerminal(ctx, state, nowSec);
+    drawTowersAndFlora(ctx, nowSec);
+
+    // 3. Holding Racetrack & Selected Flight Preview Path
+    this.drawHoldingPattern(ctx, nowSec);
+    this.drawSelectedFlightGuides(ctx, state, nowSec);
+
+    // 4. Smoke puffs
+    this.drawSmokes(ctx, state);
+
+    // 5. Aircraft sorted by altitude/y so airborne fly cleanly over ground
+    const visibleFlights = state.flights
+      .filter((f) => f.phase !== 'RADAR_INBOUND' && f.phase !== 'COMPLETED')
+      .sort((a, b) => a.altitude - b.altitude || a.pos.y - b.pos.y);
+
+    for (const f of visibleFlights) {
+      this.drawFlight(ctx, f, f.id === state.selectedFlightId, nowSec);
+    }
+
+    // 6. Wave 3 Thundercloud (if active)
+    if (state.thundercloud.active) {
+      drawThundercloud(ctx, state, nowSec);
+    }
+
+    // 7. Floating score & alert popups
+    this.drawPopups(ctx, state);
+
+    if (this.zoomMode === 'ZOOM_ISLAND') {
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  private drawHoldingPattern(ctx: CanvasRenderingContext2D, nowSec: number): void {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.72)';
+    ctx.lineWidth = 2.4;
+    ctx.setLineDash([8, 8]);
+    ctx.lineDashOffset = -nowSec * 22;
+    ctx.beginPath();
+    HOLDING_PREVIEW.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+    ctx.closePath();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  private drawSelectedFlightGuides(ctx: CanvasRenderingContext2D, state: GameState, nowSec: number): void {
+    const sel = state.flights.find((f) => f.id === state.selectedFlightId);
+    if (!sel || sel.phase === 'RADAR_INBOUND' || sel.phase === 'COMPLETED') return;
+
+    ctx.save();
+    if (sel.phase === 'HOLDING') {
+      // Show subtle dotted guide line toward recommended headwind runway!
+      const preview = buildApproachWaypoints(sel.pos, state.wind.recommendedRunway);
+      ctx.strokeStyle = 'rgba(125, 255, 175, 0.55)';
+      ctx.lineWidth = 2.2;
+      ctx.setLineDash([6, 6]);
+      ctx.lineDashOffset = -nowSec * 20;
+      ctx.beginPath();
+      ctx.moveTo(sel.pos.x, sel.pos.y - sel.altitude * 16);
+      for (const wp of [...preview.approach, preview.touchdown]) {
+        ctx.lineTo(wp.x, wp.y);
+      }
+      ctx.stroke();
+    } else if ((sel.phase === 'APPROACH' || sel.phase === 'FINAL') && sel.waypoints.length > 0) {
+      ctx.strokeStyle = '#ffe55c';
+      ctx.lineWidth = 2.8;
+      ctx.setLineDash([7, 6]);
+      ctx.lineDashOffset = -nowSec * 26;
+      ctx.beginPath();
+      ctx.moveTo(sel.pos.x, sel.pos.y - sel.altitude * 16);
+      for (const wp of sel.waypoints) {
+        ctx.lineTo(wp.x, wp.y);
+      }
+      ctx.stroke();
+    } else if ((sel.phase === 'TAXI_IN' || sel.phase === 'TAXI_OUT') && sel.taxiPath.length > 0) {
+      ctx.strokeStyle = '#8ef5ff';
+      ctx.lineWidth = 3;
+      ctx.setLineDash([5, 5]);
+      ctx.beginPath();
+      ctx.moveTo(sel.pos.x, sel.pos.y);
+      for (const nid of sel.taxiPath) {
+        const node = GROUND_NODES[nid];
+        if (node) ctx.lineTo(node.pos.x, node.pos.y);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  private drawFlight(ctx: CanvasRenderingContext2D, f: Flight, isSelected: boolean, nowSec: number): void {
+    const info = AIRLINES[f.airline];
+    const elevation = f.altitude * 16;
+    const drawX = f.pos.x;
+    const drawY = f.pos.y - elevation;
+    const modelScale =
+      f.model === 'DH8B'
+        ? this.tuning.dh8bVisualScale
+        : f.model === 'B777'
+        ? this.tuning.b777VisualScale
+        : this.tuning.b737VisualScale;
+
+    // Drop shadow: shrinks and fades with altitude
+    {
+      const k = 1 - Math.min(1, f.altitude) * 0.35;
+      ctx.save();
+      ctx.fillStyle = `rgba(18, 45, 74, ${0.3 - Math.min(1, f.altitude) * 0.1})`;
+      ctx.beginPath();
+      ctx.ellipse(f.pos.x, f.pos.y + (f.altitude > 0.04 ? 8 : 15) * modelScale, 19 * modelScale * k, 6 * modelScale * k, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Golden star selection ring
+    if (isSelected) {
+      const ringImg = assets.get('vfx_select_ring');
+      if (ringImg) {
+        const size = 74 * modelScale;
+        ctx.save();
+        ctx.translate(drawX, drawY);
+        ctx.rotate(nowSec * 0.7);
+        ctx.drawImage(ringImg, -size / 2, -size / 2, size, size);
+        ctx.restore();
+      } else {
+        ctx.save();
+        ctx.strokeStyle = '#ffe552';
+        ctx.lineWidth = 3.2;
+        ctx.beginPath();
+        ctx.arc(drawX, drawY, 27 * modelScale + Math.sin(nowSec * 6) * 2, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // SOS blinking red aura
+    if (f.special === 'SOS') {
+      ctx.save();
+      const pulse = 0.4 + 0.6 * Math.abs(Math.sin(nowSec * 6));
+      ctx.strokeStyle = `rgba(255, 72, 72, ${pulse})`;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(drawX, drawY, 25 * modelScale, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Sprite-based chibi plane + procedural motion
+    const anim = this.animatePlane(f, nowSec);
+    const facingLeft = Math.cos(f.heading) < -0.15;
+    const planeKey: AssetKey =
+      f.special === 'VIP'
+        ? 'plane_vip_crown'
+        : f.special === 'SOS'
+        ? 'plane_sos'
+        : (`plane_${f.airline}_${f.model}` as AssetKey);
+    const spriteImg = assets.get(planeKey);
+
+    ctx.save();
+    ctx.translate(drawX, drawY + anim.bob);
+    ctx.scale(modelScale, modelScale);
+    if (facingLeft) ctx.scale(-1, 1);
+    ctx.rotate(Math.max(-0.3, Math.min(0.3, Math.sin(f.heading) * 0.22 + f.bankAngle * 0.4 + anim.pitch)));
+    // squash & stretch anchored at the wheels
+    ctx.translate(0, 13);
+    ctx.scale(anim.squashX, anim.squashY);
+    ctx.translate(0, -13);
+
+    if (anim.speedLines > 0) this.drawSpeedLines(ctx, nowSec + anim.seed, anim.speedLines);
+
+    if (spriteImg) {
+      if (anim.gearDown) this.drawGearOverlay(ctx);
+
+      const baseW = 62;
+      const baseH = baseW * (spriteImg.naturalHeight / spriteImg.naturalWidth);
+      ctx.drawImage(spriteImg, -baseW / 2, -baseH / 2 - 2, baseW, baseH);
+
+      if (f.model === 'DH8B' && anim.engineOn) {
+        this.drawPropBlur(ctx, nowSec + anim.seed);
+      }
+
+      if (f.special === 'SOS') {
+        const siren = 0.35 + 0.65 * Math.abs(Math.sin(nowSec * 9));
+        const sirenImg = assets.get('vfx_sos_siren');
+        if (sirenImg) {
+          const sz = 15 + siren * 4;
+          ctx.save();
+          ctx.globalAlpha = 0.55 + 0.45 * siren;
+          ctx.drawImage(sirenImg, 7 - sz / 2, -24 - sz / 2, sz, sz);
+          ctx.restore();
+        }
+        ctx.save();
+        ctx.fillStyle = `rgba(255, 70, 70, ${0.42 * siren})`;
+        ctx.beginPath();
+        ctx.arc(7, -16, 8 + siren * 3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    } else {
+      const bodySprite = this.sprites.body({
+        airline: f.airline,
+        model: f.model,
+        vip: f.special === 'VIP',
+        gearDown: anim.gearDown,
+        frame: anim.frame,
+      });
+      PlaneSpriteAtlas.blit(ctx, bodySprite);
+      PlaneSpriteAtlas.blit(ctx, this.sprites.face(anim.expression));
+    }
+
+    this.drawNavLights(ctx, f, nowSec + anim.seed, anim.engineOn);
+    ctx.restore();
+
+    // Mood VFX overlays in screen space
+    if (anim.expression === 'happy') {
+      const burstImg = assets.get('vfx_star_burst');
+      if (burstImg) {
+        const pulse = 0.88 + 0.16 * Math.sin((nowSec + anim.seed) * 7);
+        const sz = 28 * modelScale * pulse;
+        const bx = drawX - (facingLeft ? -18 : 18) * modelScale;
+        const by = drawY + anim.bob - 20 * modelScale;
+        ctx.save();
+        ctx.globalAlpha = 0.92;
+        ctx.drawImage(burstImg, bx - sz / 2, by - sz / 2, sz, sz);
+        ctx.restore();
+      } else {
+        this.drawSparkles(ctx, drawX, drawY + anim.bob, nowSec + anim.seed, modelScale);
+      }
+    }
+    {
+      const faceKey: AssetKey | null =
+        anim.expression === 'sleepy'
+          ? 'face_sleepy'
+          : f.phase === 'GO_AROUND'
+          ? 'face_surprised'
+          : f.visualMood === 'sweat'
+          ? 'face_worried'
+          : anim.expression === 'happy'
+          ? 'face_happy'
+          : null;
+      const faceImg = faceKey ? assets.get(faceKey) : null;
+      if (faceImg) {
+        const sz = 15 * modelScale;
+        ctx.drawImage(faceImg, drawX - sz / 2, drawY + anim.bob - 31 * modelScale - sz / 2, sz, sz);
+      }
+    }
+    if (anim.expression === 'sleepy') this.drawSnooze(ctx, drawX, drawY, nowSec + anim.seed, modelScale);
+    if (f.visualMood === 'sweat' || f.special === 'SOS' || f.phase === 'GO_AROUND') {
+      const sweatImg = assets.get('vfx_sweat');
+      if (sweatImg) {
+        const bobSweat = Math.sin((nowSec + anim.seed) * 6) * 2;
+        const sz = 20 * modelScale;
+        const sx = drawX + (facingLeft ? -19 : 19) * modelScale;
+        const sy = drawY + anim.bob - 15 * modelScale + bobSweat;
+        ctx.save();
+        ctx.drawImage(sweatImg, sx - sz / 2, sy - sz / 2, sz, sz);
+        ctx.restore();
+      } else {
+        const drip = ((nowSec + anim.seed) * 1.6) % 1;
+        const sx = drawX + (facingLeft ? -16 : 16) * modelScale;
+        const sy = drawY + anim.bob - 18 * modelScale + drip * 8;
+        ctx.save();
+        ctx.globalAlpha = 1 - drip * 0.6;
+        ctx.fillStyle = '#6bd4ff';
+        ctx.strokeStyle = OUTLINE;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(sx, sy - 5);
+        ctx.quadraticCurveTo(sx + 4, sy + 3, sx, sy + 5);
+        ctx.quadraticCurveTo(sx - 4, sy + 3, sx, sy - 5);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // Callsign badge pill above plane
+    const tag = f.special === 'VIP' ? '★' : f.special === 'SOS' ? '⚠' : '';
+    const label = `${tag}${f.callsign}`;
+    ctx.save();
+    ctx.font = 'bold 11px "Fredoka", "Noto Sans TC", sans-serif';
+    const w = ctx.measureText(label).width + 18;
+    const bx = drawX - w / 2;
+    const by = drawY - 35 * modelScale;
+
+    ctx.fillStyle = isSelected ? '#ffe76b' : 'rgba(22, 33, 56, 0.85)';
+    ctx.strokeStyle = isSelected ? '#9b6409' : info.color;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.roundRect(bx, by, w, 17, 8);
+    ctx.fill();
+    ctx.stroke();
+
+    // Status dot
+    const needsAction = f.phase === 'HOLDING' || f.phase === 'READY_DEP' || f.phase === 'HOLD_SHORT';
+    ctx.fillStyle = f.special === 'SOS' ? '#ff4d4d' : needsAction ? '#5cff8d' : info.color;
+    ctx.beginPath();
+    ctx.arc(bx + 7, by + 8.5, 3, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = isSelected ? '#231b0e' : '#ffffff';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, bx + 13, by + 9);
+    ctx.restore();
+  }
+
+  private drawGearOverlay(ctx: CanvasRenderingContext2D): void {
+    const gearImg = assets.get('vfx_gear');
+    if (gearImg) {
+      for (const [gx, gy] of [
+        [-6, 15.5],
+        [-1, 16.5],
+        [12.5, 14.5],
+      ]) {
+        const h = 12;
+        const w = h * (gearImg.naturalWidth / gearImg.naturalHeight);
+        ctx.drawImage(gearImg, gx - w / 2, gy + 3 - h, w, h);
+      }
+      return;
+    }
+    ctx.save();
+    ctx.strokeStyle = OUTLINE;
+    ctx.lineCap = 'round';
+    for (const [gx, gy] of [
+      [-6, 15.5],
+      [-1, 16.5],
+      [12.5, 14.5],
+    ]) {
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.moveTo(gx, gy - 6);
+      ctx.lineTo(gx, gy);
+      ctx.stroke();
+
+      ctx.fillStyle = '#332d2b';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(gx, gy, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#d4dce6';
+      ctx.beginPath();
+      ctx.arc(gx, gy, 1.3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  private drawPropBlur(ctx: CanvasRenderingContext2D, t: number): void {
+    const blurImg = assets.get('vfx_prop_blur');
+    if (blurImg) {
+      const spin = 0.55 + 0.25 * Math.sin(t * 42);
+      ctx.save();
+      ctx.globalAlpha = spin;
+      for (const [px, py, sz] of [
+        [-1.5, -1.5, 22],
+        [23.5, -6, 17],
+      ]) {
+        ctx.save();
+        ctx.translate(px, py);
+        ctx.rotate(t * 30);
+        ctx.scale(0.4, 1);
+        ctx.drawImage(blurImg, -sz / 2, -sz / 2, sz, sz);
+        ctx.restore();
+      }
+      ctx.restore();
+      return;
+    }
+    ctx.save();
+    const spin = 0.28 + 0.14 * Math.sin(t * 42);
+    for (const [px, py, rx, ry] of [
+      [-1.5, -1.5, 3.2, 10.5],
+      [23.5, -6, 2.5, 8.2],
+    ]) {
+      ctx.fillStyle = `rgba(255, 255, 255, ${spin})`;
+      ctx.strokeStyle = `rgba(42, 34, 29, ${spin * 0.7})`;
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.ellipse(px, py, rx, ry, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  private animatePlane(f: Flight, nowSec: number) {
+    let seed = 0;
+    for (let i = 0; i < f.id.length; i++) seed = (seed * 31 + f.id.charCodeAt(i)) % 997;
+    seed = seed / 97;
+    const t = nowSec + seed;
+    const ground = f.altitude < 0.04;
+    const engineOn = f.phase !== 'TURNAROUND';
+    const fps = !engineOn ? 0 : ground ? 9 : f.speedMode === 'FAST' ? 22 : f.speedMode === 'SLOW' ? 9 : 15;
+    const frame = Math.floor(t * fps) % BODY_FRAMES;
+
+    let bob = 0;
+    if (!ground) bob = Math.sin(t * 2.6) * 1.8;
+    else if (f.phase === 'TAXI_IN' || f.phase === 'TAXI_OUT' || f.phase === 'PUSHBACK') bob = -Math.abs(Math.sin(t * 11)) * 0.9;
+    else if (f.phase === 'TURNAROUND') bob = Math.sin(t * 1.6) * 0.6;
+
+    let pitch = 0;
+    if (f.phase === 'CLIMB_OUT' || f.phase === 'GO_AROUND') pitch = -0.16;
+    else if (f.phase === 'TAKEOFF_ROLL') {
+      const p = f.phaseDuration > 0 ? f.phaseTimer / f.phaseDuration : 0;
+      const pitchStart = Math.max(0.2, this.tuning.takeoffLiftoffAt - 0.12);
+      pitch = p > pitchStart ? -0.18 * Math.min(1, (p - pitchStart) / 0.25) : 0;
+    } else if (f.phase === 'FINAL') pitch = 0.05;
+
+    // Elastic squash on touchdown, gentle breathing at the gate
+    let squashX = 1;
+    let squashY = 1;
+    if (f.phase === 'LANDING_ROLL' && f.phaseTimer < 0.6) {
+      const k = Math.exp(-f.phaseTimer * 7) * Math.cos(f.phaseTimer * 22);
+      squashX = 1 + 0.14 * k;
+      squashY = 1 - 0.16 * k;
+    } else if (f.phase === 'TURNAROUND') {
+      const b = Math.sin(t * 1.6) * 0.025;
+      squashX = 1 - b;
+      squashY = 1 + b;
+    }
+
+    let expression: Expression = 'open';
+    if (f.visualMood === 'happy') expression = 'happy';
+    else if (f.phase === 'GO_AROUND') expression = 'surprised';
+    else if (f.visualMood === 'sweat' || f.special === 'SOS') expression = 'worried';
+    else if (f.phase === 'TURNAROUND') expression = 'sleepy';
+    else if (f.blinkTimer < 0) expression = f.blinkTimer > -0.04 || f.blinkTimer < -0.11 ? 'half' : 'closed';
+
+    const gearDown = ground || f.phase === 'FINAL' || (f.phase === 'CLIMB_OUT' && f.altitude < 0.35);
+    const speedLines = !ground && f.speedMode === 'FAST' ? 1 : f.phase === 'TAKEOFF_ROLL' || f.phase === 'LANDING_ROLL' ? 0.6 : 0;
+
+    return { seed, frame, bob, pitch, squashX, squashY, expression, gearDown, speedLines, engineOn };
+  }
+
+  /** Drawn in plane-local space (nose → +x), behind the body. */
+  private drawSpeedLines(ctx: CanvasRenderingContext2D, t: number, strength: number): void {
+    ctx.save();
+    ctx.strokeStyle = `rgba(255, 255, 255, ${0.75 * strength})`;
+    ctx.lineCap = 'round';
+    ctx.lineWidth = 2;
+    for (let i = 0; i < 3; i++) {
+      const phase = (t * 3 + i * 0.37) % 1;
+      const x0 = -28 - phase * 22;
+      const y = -7 + i * 7;
+      ctx.globalAlpha = 1 - phase;
+      ctx.beginPath();
+      ctx.moveTo(x0, y);
+      ctx.lineTo(x0 - 10 - i * 3, y);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  private drawNavLights(ctx: CanvasRenderingContext2D, f: Flight, t: number, engineOn: boolean): void {
+    if (!engineOn) return;
+    const beacon = (t * 1.2) % 1 < 0.12;
+    const strobe = (t * 1.2 + 0.5) % 1 < 0.06;
+    ctx.save();
+    if (beacon) {
+      ctx.fillStyle = 'rgba(255, 70, 70, 0.95)';
+      ctx.shadowColor = '#ff4040';
+      ctx.shadowBlur = 8;
+      ctx.beginPath();
+      ctx.arc(-2, -(f.model === 'B777' ? 14 : 13.5), 1.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    if (strobe && f.altitude > 0.04) {
+      ctx.fillStyle = '#ffffff';
+      ctx.shadowColor = '#ffffff';
+      ctx.shadowBlur = 10;
+      ctx.beginPath();
+      ctx.arc(-14, 11, 1.7, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  private drawSparkles(ctx: CanvasRenderingContext2D, x: number, y: number, t: number, scale: number): void {
+    ctx.save();
+    ctx.fillStyle = '#fff29a';
+    ctx.strokeStyle = OUTLINE;
+    ctx.lineWidth = 1;
+    for (let i = 0; i < 3; i++) {
+      const p = (t * 0.9 + i / 3) % 1;
+      const a = i * 2.1 + t * 0.4;
+      const r = (20 + p * 12) * scale;
+      const sz = 3.2 * Math.sin(p * Math.PI);
+      const sx = x + Math.cos(a) * r;
+      const sy = y - 6 + Math.sin(a) * r * 0.6 - p * 6;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy - sz * 1.6);
+      ctx.quadraticCurveTo(sx, sy, sx + sz * 1.6, sy);
+      ctx.quadraticCurveTo(sx, sy, sx, sy + sz * 1.6);
+      ctx.quadraticCurveTo(sx, sy, sx - sz * 1.6, sy);
+      ctx.quadraticCurveTo(sx, sy, sx, sy - sz * 1.6);
+      ctx.fill();
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  private drawSnooze(ctx: CanvasRenderingContext2D, x: number, y: number, t: number, scale: number): void {
+    ctx.save();
+    ctx.font = 'bold 10px "Fredoka", sans-serif';
+    ctx.textAlign = 'center';
+    for (let i = 0; i < 2; i++) {
+      const p = (t * 0.45 + i * 0.5) % 1;
+      ctx.globalAlpha = Math.sin(p * Math.PI);
+      ctx.fillStyle = '#ffffff';
+      ctx.strokeStyle = 'rgba(42, 34, 29, 0.7)';
+      ctx.lineWidth = 2.5;
+      const zx = x + (12 + p * 8) * scale;
+      const zy = y - (16 + p * 16) * scale;
+      ctx.font = `bold ${8 + p * 5}px "Fredoka", sans-serif`;
+      ctx.strokeText('z', zx, zy);
+      ctx.fillText('z', zx, zy);
+    }
+    ctx.restore();
+  }
+
+  private drawSmokes(ctx: CanvasRenderingContext2D, state: GameState): void {
+    const puffImg = assets.get('vfx_smoke_puff');
+    for (const s of state.smokes) {
+      const alpha = Math.max(0, 1 - s.age / s.duration);
+      ctx.save();
+      if (puffImg) {
+        const size = s.radius * 3.2;
+        ctx.globalAlpha = alpha * 0.85;
+        ctx.drawImage(puffImg, s.x - size / 2, s.y - size / 2, size, size * (puffImg.naturalHeight / puffImg.naturalWidth));
+      } else {
+        ctx.globalAlpha = alpha * 0.75;
+        ctx.fillStyle = s.color;
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, s.radius, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
+
+  private drawPopups(ctx: CanvasRenderingContext2D, state: GameState): void {
+    for (const p of state.popups) {
+      const alpha = Math.max(0, 1 - Math.pow(p.age / p.duration, 2));
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.font = 'bold 16px "Fredoka", "Noto Sans TC", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.strokeStyle = '#1f1812';
+      ctx.lineWidth = 4;
+      ctx.strokeText(p.text, p.pos.x, p.pos.y);
+      ctx.fillStyle = p.color;
+      ctx.fillText(p.text, p.pos.x, p.pos.y);
+      ctx.restore();
+    }
+  }
+}

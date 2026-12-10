@@ -1,0 +1,664 @@
+import './style.css';
+import { SoundEngine } from './audio/sound';
+import { AIRLINES, GATE_ORDER } from './game/map';
+import { AtcSimulation } from './game/simulation';
+import { GameTuning, getModifiedKeys, loadTuning, saveTuning } from './game/tuning';
+import { buildReview } from './game/review';
+import { STAGE_1 } from './game/stage1';
+import { CatMood, Flight, GateId } from './game/types';
+import { applyUiAssetCssVars, ASSET_URLS, assets } from './render/assets';
+import { IslandCanvasRenderer } from './render/canvasRenderer';
+import { renderSectorRadar } from './render/radarRenderer';
+import { TuningPanelController } from './ui/tuningPanel';
+
+applyUiAssetCssVars();
+assets.preloadCanvasAssets();
+
+const initialTuning = loadTuning();
+const sound = new SoundEngine();
+sound.speechRate = initialTuning.radioSpeechRate;
+sound.speechCooldownMs = initialTuning.radioCooldownSec * 1000;
+
+const renderer = new IslandCanvasRenderer();
+renderer.tuning = { ...initialTuning };
+
+const sim = new AtcSimulation(
+  STAGE_1,
+  {
+    onSound: (cue) => sound.play(cue),
+    onRadioSpeak: (text) => sound.speakRadio(text),
+  },
+  initialTuning
+);
+
+// DOM references
+const islandCanvas = document.getElementById('island-canvas') as HTMLCanvasElement;
+const radarCanvas = document.getElementById('radar-canvas') as HTMLCanvasElement;
+const pauseBadge = document.getElementById('pause-badge') as HTMLDivElement;
+
+const hudTimer = document.getElementById('hud-timer') as HTMLElement;
+const hudScore = document.getElementById('hud-score') as HTMLElement;
+const hudCombo = document.getElementById('hud-combo') as HTMLElement;
+const hudStressEmoji = document.getElementById('hud-stress-emoji') as HTMLImageElement;
+const hudStressPct = document.getElementById('hud-stress-pct') as HTMLElement;
+const hudStressBar = document.getElementById('hud-stress-bar') as HTMLElement;
+
+const hudWindDeg = document.getElementById('hud-wind-deg') as HTMLElement;
+const hudWindRwy = document.getElementById('hud-wind-rwy') as HTMLElement;
+const hudCounts = document.getElementById('hud-counts') as HTMLElement;
+
+const catPortrait = document.getElementById('cat-portrait') as HTMLImageElement;
+const catMessage = document.getElementById('cat-message') as HTMLElement;
+const radioBar = document.querySelector('.radio-bar') as HTMLElement;
+const radioText = document.getElementById('radio-text') as HTMLElement;
+
+const gatesRow = document.getElementById('gates-row') as HTMLDivElement;
+const stripsList = document.getElementById('flight-strips-list') as HTMLDivElement;
+const selectedHeader = document.getElementById('selected-header') as HTMLDivElement;
+const commandGrid = document.getElementById('command-grid') as HTMLDivElement;
+
+const btnPause = document.getElementById('btn-pause') as HTMLButtonElement;
+const btnRestart = document.getElementById('btn-restart') as HTMLButtonElement;
+const btnSpeed = document.getElementById('btn-speed') as HTMLButtonElement;
+const btnAudio = document.getElementById('btn-audio') as HTMLButtonElement;
+const btnHelp = document.getElementById('btn-help') as HTMLButtonElement;
+const btnNoFail = document.getElementById('btn-nofail') as HTMLButtonElement;
+const btnTuning = document.getElementById('btn-tuning') as HTMLButtonElement;
+const badgeTuningCount = document.getElementById('badge-tuning-count') as HTMLSpanElement;
+const tuningHost = document.getElementById('tuning-panel-host') as HTMLElement;
+const btnZoom = document.getElementById('btn-zoom') as HTMLButtonElement;
+const btnFast = document.getElementById('btn-fast') as HTMLButtonElement;
+
+const badgePause = document.getElementById('badge-pause') as HTMLSpanElement;
+const badgeSpeed = document.getElementById('badge-speed') as HTMLSpanElement;
+const badgeAudio = document.getElementById('badge-audio') as HTMLSpanElement;
+const badgeFast = document.getElementById('badge-fast') as HTMLSpanElement;
+
+const helpDialog = document.getElementById('help-dialog') as HTMLDialogElement;
+const resultDialog = document.getElementById('result-dialog') as HTMLDialogElement;
+const resultCat = document.getElementById('result-cat') as HTMLImageElement;
+const resultTitle = document.getElementById('result-dialog-title') as HTMLElement;
+const resultStars = document.getElementById('result-stars') as HTMLElement;
+const resultSubtitle = document.getElementById('result-subtitle') as HTMLElement;
+const resultStats = document.getElementById('result-stats') as HTMLElement;
+
+function updateTuningBadge(tuning: GameTuning): void {
+  const count = getModifiedKeys(tuning).length;
+  badgeTuningCount.hidden = count === 0;
+  badgeTuningCount.textContent = String(count);
+}
+
+function applyTuning(next: GameTuning): void {
+  sim.setTuning(next);
+  renderer.tuning = { ...next };
+  sound.speechRate = next.radioSpeechRate;
+  sound.speechCooldownMs = next.radioCooldownSec * 1000;
+  saveTuning(next);
+  updateTuningBadge(next);
+  btnNoFail.classList.toggle('is-on', next.noFail);
+  const nfLabel = btnNoFail.querySelector('span');
+  if (nfLabel) nfLabel.textContent = next.noFail ? '不會失敗：開' : '不會失敗：關';
+  lastUiFingerprint = '';
+}
+
+const tuningPanel = new TuningPanelController(tuningHost, sim.tuning, {
+  onChange: (next) => applyTuning(next),
+  onResetStage: () => {
+    sound.play('click');
+    sim.reset();
+    resultShown = false;
+    lastUiFingerprint = '';
+  },
+  onSpawnHolding: (model) => {
+    sim.debugSpawnHolding(model);
+    lastUiFingerprint = '';
+  },
+  onSpawnTakeoff: () => {
+    sim.debugSpawnTakeoffReady();
+    lastUiFingerprint = '';
+  },
+  onTestMessage: () => {
+    sim.debugTriggerMessageTest();
+    lastUiFingerprint = '';
+  },
+  onToggleThunder: () => {
+    sim.debugToggleThundercloud();
+    lastUiFingerprint = '';
+  },
+});
+updateTuningBadge(sim.tuning);
+if (sim.tuning.noFail) {
+  btnNoFail.classList.add('is-on');
+  const nf0 = btnNoFail.querySelector('span');
+  if (nf0) nf0.textContent = '不會失敗：開';
+}
+
+// Pre-mount all 4 cat mood portraits and 3 stress face icons at startup so switching moods
+// toggles `.hidden` cleanly without re-fetching images mid-session.
+const CAT_FALLBACK_SVG =
+  'data:image/svg+xml;utf8,' +
+  encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><circle cx="50" cy="50" r="48" fill="#d9f6ff"/><circle cx="50" cy="54" r="28" fill="#f7a852" stroke="#241b16" stroke-width="4"/><circle cx="40" cy="52" r="4" fill="#241b16"/><circle cx="60" cy="52" r="4" fill="#241b16"/></svg>`
+  );
+
+function attachCatFallback(img: HTMLImageElement): void {
+  img.addEventListener('error', () => {
+    if (!img.src.startsWith('data:image/svg')) {
+      img.src = CAT_FALLBACK_SVG;
+    }
+  });
+}
+
+attachCatFallback(catPortrait);
+catPortrait.src = ASSET_URLS.cat_normal;
+
+const catRing = catPortrait.parentElement as HTMLElement;
+const createMountedCatImg = (mood: CatMood): HTMLImageElement => {
+  const img = document.createElement('img');
+  img.alt = '貓咪管制教官';
+  img.hidden = true;
+  attachCatFallback(img);
+  img.src =
+    mood === 'happy'
+      ? ASSET_URLS.cat_happy
+      : mood === 'alert'
+      ? ASSET_URLS.cat_alert
+      : ASSET_URLS.cat_victory;
+  catRing.appendChild(img);
+  return img;
+};
+
+const catImgs: Record<CatMood, HTMLImageElement> = {
+  normal: catPortrait,
+  happy: createMountedCatImg('happy'),
+  alert: createMountedCatImg('alert'),
+  victory: createMountedCatImg('victory'),
+};
+
+type StressTier = 'happy' | 'sweat' | 'angry';
+const createMountedStressImg = (tier: StressTier): HTMLImageElement => {
+  const img = document.createElement('img');
+  img.className = 'stress-face-icon';
+  img.alt = '壓力狀態';
+  img.hidden = true;
+  img.src = tier === 'sweat' ? ASSET_URLS.ui_stress_sweat : ASSET_URLS.ui_stress_angry;
+  hudStressEmoji.insertAdjacentElement('afterend', img);
+  return img;
+};
+
+hudStressEmoji.src = ASSET_URLS.ui_stress_happy;
+const stressImgs: Record<StressTier, HTMLImageElement> = {
+  happy: hudStressEmoji,
+  sweat: createMountedStressImg('sweat'),
+  angry: createMountedStressImg('angry'),
+};
+
+let lastCatMood: CatMood = 'normal';
+let lastStressTier: StressTier = 'happy';
+
+// UI interaction handlers
+islandCanvas.addEventListener('click', (e) => {
+  const hit = renderer.hitTestFlight(islandCanvas, e.clientX, e.clientY, sim.state);
+  if (hit) {
+    sim.selectFlight(hit.id);
+    lastUiFingerprint = '';
+  }
+});
+
+btnPause.addEventListener('click', () => {
+  sim.togglePause();
+  lastUiFingerprint = '';
+});
+
+btnRestart.addEventListener('click', () => {
+  sound.play('click');
+  sim.reset();
+  resultShown = false;
+  lastUiFingerprint = '';
+});
+
+const handleSpeedCycle = () => {
+  sim.cycleSimSpeed();
+  lastUiFingerprint = '';
+};
+btnSpeed.addEventListener('click', handleSpeedCycle);
+btnFast.addEventListener('click', handleSpeedCycle);
+
+btnAudio.addEventListener('click', () => {
+  const mode = sound.cycleMode();
+  if (mode === 'ALL') {
+    badgeAudio.hidden = true;
+    btnAudio.classList.remove('is-muted', 'sfx-only');
+  } else if (mode === 'SFX_ONLY') {
+    badgeAudio.hidden = true;
+    btnAudio.classList.add('sfx-only');
+    btnAudio.classList.remove('is-muted');
+  } else {
+    badgeAudio.hidden = true;
+    btnAudio.classList.remove('sfx-only');
+    btnAudio.classList.add('is-muted');
+  }
+  btnAudio.title = mode === 'ALL' ? '音效＋無線電語音' : mode === 'SFX_ONLY' ? '僅音效 (靜音語音)' : '靜音';
+});
+
+btnZoom.addEventListener('click', () => {
+  sound.play('click');
+  const zm = renderer.toggleZoom();
+  btnZoom.classList.toggle('is-active', zm === 'ZOOM_ISLAND');
+});
+
+btnHelp.addEventListener('click', () => {
+  sound.play('click');
+  if (!sim.state.isPaused) sim.togglePause();
+  helpDialog.showModal();
+  lastUiFingerprint = '';
+});
+
+btnNoFail.addEventListener('click', () => {
+  sound.play('click');
+  const next = { ...sim.tuning, noFail: !sim.tuning.noFail };
+  applyTuning(next);
+  tuningPanel.setTuning(next);
+});
+
+btnTuning.addEventListener('click', () => {
+  sound.play('click');
+  const open = tuningPanel.toggle();
+  btnTuning.classList.toggle('is-open', open);
+});
+
+helpDialog.addEventListener('close', () => {
+  helpDialog.returnValue = '';
+});
+
+resultDialog.addEventListener('close', () => {
+  const val = resultDialog.returnValue;
+  resultDialog.returnValue = '';
+  if (val === 'replay') {
+    sim.reset();
+    resultShown = false;
+    lastUiFingerprint = '';
+  }
+});
+
+// Keyboard shortcuts: Space pause, 1-4 execute context command, T toggle tuning panel
+window.addEventListener('keydown', (e) => {
+  if (helpDialog.open || resultDialog.open) return;
+  const target = e.target as HTMLElement | null;
+  if (
+    target &&
+    (target instanceof HTMLInputElement ||
+      target instanceof HTMLTextAreaElement ||
+      target instanceof HTMLSelectElement ||
+      target.isContentEditable)
+  ) {
+    return;
+  }
+
+  if (e.code === 'Space') {
+    e.preventDefault();
+    sim.togglePause();
+    lastUiFingerprint = '';
+  } else if (e.code === 'KeyT' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    e.preventDefault();
+    sound.play('click');
+    const open = tuningPanel.toggle();
+    btnTuning.classList.toggle('is-open', open);
+  } else if (e.key >= '1' && e.key <= '4') {
+    const idx = parseInt(e.key, 10) - 1;
+    const cmds = sim.getContextCommands(sim.getSelectedFlight());
+    if (cmds[idx] && cmds[idx].enabled) {
+      cmds[idx].onExecute();
+      lastUiFingerprint = '';
+    }
+  }
+});
+
+function formatTime(sec: number): string {
+  const s = Math.max(0, Math.ceil(sec));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
+
+function getPhaseTag(f: Flight): string {
+  switch (f.phase) {
+    case 'RADAR_INBOUND':
+      return 'RDR';
+    case 'HOLDING':
+      return 'APP';
+    case 'APPROACH':
+    case 'FINAL':
+      return 'FIN';
+    case 'GO_AROUND':
+      return 'G/A';
+    case 'LANDING_ROLL':
+    case 'TAXI_IN':
+    case 'TURNAROUND':
+    case 'PUSHBACK':
+    case 'TAXI_OUT':
+      return 'GND';
+    case 'READY_DEP':
+      return 'DEL';
+    case 'HOLD_SHORT':
+    case 'TAKEOFF_ROLL':
+    case 'CLIMB_OUT':
+      return 'TWR';
+    default:
+      return '---';
+  }
+}
+
+let lastUiFingerprint = '';
+let resultShown = false;
+
+function syncDomHud(): void {
+  const st = sim.state;
+
+  // Always update crisp clock / score / stress numbers
+  hudTimer.textContent = formatTime(st.stageTimeRemaining);
+  hudScore.textContent = `${st.score.toLocaleString()} / ${st.targetScore.toLocaleString()}`;
+  hudCombo.textContent = `COMBO x${st.combo}`;
+
+  const stressInt = Math.round(st.stress);
+  hudStressPct.textContent = `${stressInt}%`;
+  hudStressBar.style.width = `${stressInt}%`;
+
+  const stressTier: StressTier =
+    stressInt >= 70 ? 'angry' : stressInt >= 35 ? 'sweat' : 'happy';
+  if (stressTier !== lastStressTier) {
+    lastStressTier = stressTier;
+    for (const key of ['happy', 'sweat', 'angry'] as const) {
+      stressImgs[key].hidden = key !== stressTier;
+    }
+  }
+
+  pauseBadge.hidden = !st.isPaused;
+  badgePause.hidden = !st.isPaused;
+  btnPause.classList.toggle('is-active', st.isPaused);
+  btnPause.classList.toggle('show-play', st.isPaused);
+
+  const effSpeed = sim.getEffectiveTimeScale();
+  const speedTxt = `${Number(effSpeed.toFixed(2))}x`;
+  badgeSpeed.textContent = speedTxt;
+  badgeFast.textContent = speedTxt;
+  const isSpeedCustom = Math.abs(effSpeed - 1) > 0.01;
+  btnSpeed.classList.toggle('is-active', isSpeedCustom);
+  btnFast.classList.toggle('is-active', isSpeedCustom);
+
+  hudWindDeg.textContent = `${String(st.wind.directionDeg).padStart(3, '0')}° / ${st.wind.speedKt} kt`;
+  hudWindRwy.textContent = `★推薦進場 RWY ${st.wind.recommendedRunway}`;
+
+  if (st.catMood !== lastCatMood) {
+    lastCatMood = st.catMood;
+    for (const key of ['normal', 'happy', 'alert', 'victory'] as const) {
+      catImgs[key].hidden = key !== st.catMood;
+    }
+  }
+  catMessage.textContent = st.catMessage;
+
+  if (st.radioLog[0]) {
+    radioText.textContent = st.radioLog[0].text;
+  }
+  radioBar.classList.toggle('is-stale', st.radioAge > sim.tuning.radioHoldSec);
+
+  btnTuning.classList.toggle('is-open', tuningPanel.getIsOpen());
+
+  // Structural fingerprint to avoid unnecessary DOM rebuilds on 60fps frames
+  const fp = [
+    st.selectedFlightId ?? '',
+    st.wind.recommendedRunway,
+    st.isPaused ? 'P' : 'R',
+    st.flights.map((f) => `${f.id}:${f.phase}:${f.assignedGate ?? ''}:${f.assignedRunway}:${f.speedMode}:${Math.floor(f.phaseTimer)}`).join('|'),
+    GATE_ORDER.map((g) => `${g}:${st.gates[g].occupiedBy ?? ''}:${st.gates[g].reservedBy ?? ''}`).join('|'),
+  ].join('#');
+
+  if (fp !== lastUiFingerprint) {
+    lastUiFingerprint = fp;
+    renderGatesAndStrips();
+    renderCommandDeck();
+  }
+
+  // Show end-of-stage modal once
+  if ((st.isVictory || st.isGameOver) && !resultShown) {
+    resultShown = true;
+    showResultModal();
+  }
+}
+
+function renderGatesAndStrips(): void {
+  const st = sim.state;
+
+  const arrCount = st.flights.filter((f) => f.isArrival && f.phase !== 'COMPLETED').length;
+  const depCount = st.flights.filter((f) => !f.isArrival && f.phase !== 'COMPLETED').length;
+  hudCounts.textContent = `ARR ${arrCount} · DEP ${depCount}`;
+
+  // Gates G1-G4
+  gatesRow.innerHTML = '';
+  for (const gid of GATE_ORDER) {
+    const gate = st.gates[gid];
+    const info = AIRLINES[gate.airline];
+    const occFlight = gate.occupiedBy ? st.flights.find((f) => f.id === gate.occupiedBy) : null;
+    const resFlight = !occFlight && gate.reservedBy ? st.flights.find((f) => f.id === gate.reservedBy) : null;
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'gate-pill';
+    btn.style.setProperty('--gate-img', `var(--img-gate-${gate.airline})`);
+    btn.classList.toggle('is-occupied', !!occFlight);
+    btn.title = occFlight
+      ? `點擊選取 ${occFlight.callsign}`
+      : `點擊指派已選到場機前往 ${gid} (${info.nameZh}專屬門)`;
+
+    const idSpan = document.createElement('span');
+    idSpan.className = 'gate-pill-id';
+    idSpan.style.color = info.color;
+    idSpan.textContent = gid;
+
+    const flSpan = document.createElement('span');
+    flSpan.className = 'gate-pill-flight';
+    flSpan.textContent = occFlight ? occFlight.callsign : resFlight ? `→${resFlight.callsign}` : '空位';
+
+    btn.append(idSpan, flSpan);
+    btn.addEventListener('click', () => {
+      sim.clickGatePill(gid as GateId);
+      lastUiFingerprint = '';
+    });
+    gatesRow.appendChild(btn);
+  }
+
+  // Flight Strips
+  stripsList.innerHTML = '';
+  const visible = st.flights
+    .filter((f) => f.phase !== 'COMPLETED')
+    .sort((a, b) => {
+      const priority = (f: Flight) =>
+        f.special === 'SOS' ? 0 : f.phase === 'HOLD_SHORT' || f.phase === 'HOLDING' || f.phase === 'READY_DEP' ? 1 : 2;
+      return priority(a) - priority(b);
+    });
+
+  for (const f of visible) {
+    const info = AIRLINES[f.airline];
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'flight-strip' + (st.selectedFlightId === f.id ? ' is-selected' : '');
+    btn.style.setProperty('--strip-img', `var(--img-strip-${f.airline})`);
+    btn.setAttribute('role', 'option');
+    btn.setAttribute('aria-selected', st.selectedFlightId === f.id ? 'true' : 'false');
+
+    const top = document.createElement('div');
+    top.className = 'strip-top';
+
+    const left = document.createElement('div');
+    left.className = 'strip-id-group';
+
+    const tag = document.createElement('span');
+    tag.className = 'airline-tag';
+    tag.style.background = info.color;
+    tag.textContent = f.airline;
+
+    const cs = document.createElement('span');
+    cs.className = 'strip-callsign';
+    cs.textContent = `${f.special === 'VIP' ? '★' : f.special === 'SOS' ? '⚠' : ''}${f.callsign}`;
+
+    const model = document.createElement('span');
+    model.className = 'strip-model';
+    model.textContent = f.model;
+
+    left.append(tag, cs, model);
+
+    const phase = document.createElement('span');
+    phase.className = 'strip-phase-badge';
+    phase.textContent = getPhaseTag(f);
+
+    top.append(left, phase);
+
+    const bottom = document.createElement('div');
+    bottom.className = 'strip-bottom';
+
+    const status = document.createElement('span');
+    status.className = 'strip-status';
+
+    const dot = document.createElement('span');
+    dot.className = 'status-dot';
+    const needsAction = f.phase === 'HOLDING' || f.phase === 'READY_DEP' || f.phase === 'HOLD_SHORT';
+    dot.style.background = f.special === 'SOS' ? '#ff4444' : needsAction ? '#3de07a' : '#ffd24d';
+
+    const stTxt = document.createElement('span');
+    if (f.phase === 'TURNAROUND') {
+      const rem = Math.max(0, Math.ceil(f.phaseDuration - f.phaseTimer));
+      stTxt.textContent = `${f.isColorMatched ? '★同色快速整備' : '地勤整備中'} ${rem}s`;
+    } else if (f.phase === 'RADAR_INBOUND') {
+      stTxt.textContent = `雷達進場 ${Math.ceil(f.radarTimer)}s`;
+    } else {
+      stTxt.textContent = f.statusText;
+    }
+
+    status.append(dot, stTxt);
+
+    const meta = document.createElement('span');
+    meta.className = 'strip-meta';
+    meta.textContent = f.assignedGate ? `${f.assignedGate}` : `RWY ${f.assignedRunway}`;
+
+    bottom.append(status, meta);
+    btn.append(top, bottom);
+
+    btn.addEventListener('click', () => {
+      sim.selectFlight(f.id);
+      lastUiFingerprint = '';
+    });
+
+    stripsList.appendChild(btn);
+  }
+}
+
+function renderCommandDeck(): void {
+  const f = sim.getSelectedFlight();
+  if (!f) {
+    selectedHeader.textContent = '請點選畫面或資料條上的班機';
+  } else {
+    const info = AIRLINES[f.airline];
+    const tag = f.special === 'VIP' ? ' · ★VIP雙倍' : f.special === 'SOS' ? ' · ⚠緊急優先' : '';
+    selectedHeader.textContent = `${f.callsign} (${info.nameZh} · ${f.model}${tag})`;
+  }
+
+  const cmds = sim.getContextCommands(f);
+  commandGrid.innerHTML = '';
+
+  cmds.forEach((c, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `cmd-btn cmd-${c.variant}`;
+    btn.disabled = !c.enabled;
+
+    const key = document.createElement('span');
+    key.className = 'cmd-key';
+    key.textContent = String(idx + 1);
+
+    const lbl = document.createElement('span');
+    lbl.className = 'cmd-label';
+    lbl.textContent = c.label;
+
+    const sub = document.createElement('span');
+    sub.className = 'cmd-sub';
+    sub.textContent = c.subLabel;
+
+    btn.append(key, lbl, sub);
+    btn.addEventListener('click', () => {
+      if (c.enabled) {
+        c.onExecute();
+        lastUiFingerprint = '';
+      }
+    });
+    commandGrid.appendChild(btn);
+  });
+}
+
+function showResultModal(): void {
+  const st = sim.state;
+  const t3 = sim.tuning.targetScore3Star;
+  const t2 = Math.round((t3 * sim.stage.targets[1]) / sim.stage.targets[2]);
+  const t1 = Math.round((t3 * sim.stage.targets[0]) / sim.stage.targets[2]);
+  const stars =
+    st.isGameOver
+      ? 0
+      : st.score >= t3
+      ? 3
+      : st.score >= t2
+      ? 2
+      : st.score >= t1
+      ? 1
+      : 0;
+
+  attachCatFallback(resultCat);
+  resultCat.src = catImgs[st.isVictory ? 'victory' : 'alert'].src;
+  resultTitle.textContent = st.isVictory ? `🎉 ${sim.stage.title} 執勤圓滿達成！` : '💦 塔台壓力過高';
+  resultStars.textContent = '';
+  for (let i = 0; i < 3; i++) {
+    const star = document.createElement('span');
+    star.className = 'result-star' + (i < stars ? ' is-full' : '');
+    resultStars.appendChild(star);
+  }
+  (document.getElementById('result-trophy') as HTMLElement).hidden = !st.isVictory;
+  (document.getElementById('result-seal') as HTMLElement).hidden = stars < 3;
+  resultStars.setAttribute('aria-label', `${stars} 顆星`);
+  resultSubtitle.textContent = st.isVictory
+    ? `最終得分 ${st.score.toLocaleString()} 分！海島機場在你的指揮下順暢無比！`
+    : '塔台壓力達到 100%，別氣餒，提早推出同色門班機再試一次！';
+
+  resultStats.innerHTML = `
+    <div>成功降落：<strong>${st.stats.landings} 架</strong></div>
+    <div>安全起飛：<strong>${st.stats.takeoffs} 架</strong></div>
+    <div>★同色門配對：<strong>${st.stats.colorMatches} 次</strong></div>
+    <div>★逆風操作：<strong>${st.stats.headwindOps} 次</strong></div>
+    <div>最高連段：<strong>x${st.stats.maxCombo}</strong></div>
+    <div>自動重飛：<strong>${st.stats.goArounds} 次</strong></div>
+  `;
+
+  const review = buildReview(st);
+  resultStats.innerHTML += `
+    <h2 class="result-review-title">本局回顧</h2>
+    ${review.rows.map((r) => `<div>${r.label}：<strong>${r.value}</strong></div>`).join('')}
+    <p class="result-advice">💡 ${review.advice}</p>
+  `;
+  resultDialog.showModal();
+}
+
+// Main 60fps loop
+let prevTime = performance.now();
+function frame(now: number): void {
+  const dt = (now - prevTime) / 1000;
+  prevTime = now;
+
+  sim.step(dt);
+  const nowSec = now / 1000;
+
+  renderer.render(islandCanvas, sim.state, nowSec);
+  renderSectorRadar(radarCanvas, sim.state, nowSec);
+  syncDomHud();
+
+  requestAnimationFrame(frame);
+}
+
+syncDomHud();
+requestAnimationFrame(frame);
